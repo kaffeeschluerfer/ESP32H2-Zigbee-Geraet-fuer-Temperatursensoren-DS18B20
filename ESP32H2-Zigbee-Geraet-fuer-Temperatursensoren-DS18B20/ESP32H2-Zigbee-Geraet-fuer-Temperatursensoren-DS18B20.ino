@@ -3,18 +3,10 @@
 // Max. 6× DS18B20, austauschbar
 // ============================================
 
-// ------------------------------------------------------------
-// Sicherheitsprüfung: Bitte sicherstellen, dass der ESP32 im
-// "Zigbee-End-Device-Modus" kompiliert wird!
-// ------------------------------------------------------------
 #ifndef ZIGBEE_MODE_ED
 #error "Zigbee end device mode is not selected in Tools->Zigbee mode"
 #endif
 
-// ------------------------------------------------------------
-// Einbindung aller benötigten Bibliotheken.
-// Hinweis: "OneWire.h" funktioniert auf dem ESP32-H2 nicht!
-// ------------------------------------------------------------
 #include <Zigbee.h>
 #include <OneWireNg_CurrentPlatform.h>
 #include <OneWireNg.h>
@@ -22,49 +14,23 @@
 #include <Adafruit_NeoPixel.h>
 #include <Preferences.h>
 #include "esp_sleep.h"
+#include <math.h>
 
-/* ================== Build mode ==================
- * DEBUG_NO_SLEEP:
- *  - aktiviert Debug-Betrieb
- *  - kein Deep Sleep
- *  - periodisches Reporting alle 30s
- *  Folgende Zeile für Produktivbetrieb auskommentieren,
- *  damit wird der Deep Sleep aktiviert
- * ================================================= */
 #define DEBUG_NO_SLEEP
 
-/* ================== Pin-Definitionen ==================
- * ONE_WIRE_BUS : Datenpin für alle DS18B20-Temperatursensoren
- * LED_PIN      : WS2812 Status-LED (Onboard ESP32-H2)
- * BUTTON_PIN   : Boot-Taster für Factory-Reset (>3s halten)
- * ===================================================== */
 #define ONE_WIRE_BUS 4
 #define LED_PIN      8
 #define LED_COUNT    1
 #define BUTTON_PIN   BOOT_PIN
 
-/* ================== System-Limits ==================
- * MAX_SENSORS    : Maximal anschließbare DS18B20
- * FIRST_ENDPOINT : Start-Endpunkt für Zigbee-Sensoren
- * =================================================== */
 #define MAX_SENSORS 6
 #define FIRST_ENDPOINT 10
 
-/* ================== Hardware-Objekte ==================
- * OneWire            : Low-Level OneWire-Bus
- * DallasTemperature  : DS18B20 High-Level API
- * NeoPixel LED       : Statusanzeige
- * Preferences (NVS)  : Persistente Slot-Speicherung
- * ===================================================== */
 OneWire oneWire(ONE_WIRE_BUS);
 DallasTemperature dallas(&oneWire);
 Adafruit_NeoPixel led(LED_COUNT, LED_PIN, NEO_GRB + NEO_KHZ800);
 Preferences prefs;
 
-/* ================== Zigbee-Endpunkte ==================
- * Jeder Endpunkt entspricht genau einem Temperatursensor
- * Endpunkte 10–15 werden bewusst statt 1–6 verwendet
- * ===================================================== */
 ZigbeeTempSensor zbTemp[MAX_SENSORS] = {
   ZigbeeTempSensor(10),
   ZigbeeTempSensor(11),
@@ -74,33 +40,19 @@ ZigbeeTempSensor zbTemp[MAX_SENSORS] = {
   ZigbeeTempSensor(15)
 };
 
-/* ================== Sensor-Slot-Verwaltung ==================
- * Jeder Slot repräsentiert einen logischen Sensor (Sensor1–6)
- * und speichert die feste DS18B20-ROM-Adresse persistent
- * ========================================================== */
 struct SensorSlot {
-  bool used;           // Slot belegt oder frei
-  DeviceAddress addr; // 64-Bit-ROM-Adresse
+  bool used;
+  DeviceAddress addr;
 };
 
 SensorSlot slots[MAX_SENSORS];
 uint8_t activeSensorCount = 0;
 
-/* ================== Zeitkonstanten ==================
- * Werte werden bewusst in Sekunden definiert
- * ==================================================== */
-constexpr uint32_t Tiefschlafdauer = 120; // Sekunden
-constexpr uint32_t Ausleseintervall = 30; // Sekunden
+constexpr uint32_t Tiefschlafdauer = 120;
+constexpr uint32_t Ausleseintervall = 30;
 
-// Zentrale Umrechnung
 constexpr uint64_t SLEEP_TIME_US = (uint64_t)Tiefschlafdauer * 1000000ULL;
 constexpr unsigned long REPORT_INTERVAL_MS = Ausleseintervall * 1000UL;
-
-/* ================== LED-Hilfsfunktionen ==================
- * Rot   : Warten auf Zigbee-Join
- * Blau  : Zigbee-Join erfolgreich (5s)
- * Grün  : Zigbee-Reporting (Anzahl Sensoren)
- * ======================================================== */
 
 void ledBlueJoin() {
   led.setPixelColor(0, led.Color(0, 0, 255));
@@ -134,9 +86,6 @@ void ledRedBlinkFast() {
   delay(200);
 }
 
-/* ================== Factory Reset ==================
- * BOOT >3s: Zigbee + Sensor-Slots löschen
- * =================================================== */
 void checkFactoryReset() {
   if (digitalRead(BUTTON_PIN) == LOW) {
     delay(100);
@@ -154,12 +103,12 @@ void checkFactoryReset() {
   }
 }
 
-/* ================== Slot-Persistenz ================== */
 void loadSlots() {
   prefs.begin("ds18b20", true);
   for (int i = 0; i < MAX_SENSORS; i++) {
     slots[i].used = prefs.getBool((String("u") + i).c_str(), false);
-    if (slots[i].used) prefs.getBytes((String("a") + i).c_str(), slots[i].addr, 8);
+    if (slots[i].used)
+      prefs.getBytes((String("a") + i).c_str(), slots[i].addr, 8);
   }
   prefs.end();
 }
@@ -187,7 +136,6 @@ int findFreeSlot() {
   return -1;
 }
 
-/* ================== setup() ================== */
 void setup() {
   Serial.begin(115200);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
@@ -232,9 +180,13 @@ void setup() {
   checkFactoryReset();
 
   dallas.requestTemperatures();
+  delay(100);
+
   for (int i = 0; i < MAX_SENSORS; i++) {
     if (!slots[i].used) continue;
-    int temp = (int)lroundf(dallas.getTempC(slots[i].addr));
+    float t = dallas.getTempC(slots[i].addr);
+    if (t == DEVICE_DISCONNECTED_C || isnan(t)) continue;
+    int temp = lroundf(t);
     zbTemp[i].setTemperature(temp);
     zbTemp[i].reportTemperature();
   }
@@ -245,16 +197,20 @@ void setup() {
 #endif
 }
 
-/* ================== loop() ================== */
 void loop() {
 #ifdef DEBUG_NO_SLEEP
   static unsigned long lastReport = 0;
   if (millis() - lastReport >= REPORT_INTERVAL_MS) {
     lastReport = millis();
+
     dallas.requestTemperatures();
+    delay(100);
+
     for (int i = 0; i < MAX_SENSORS; i++) {
       if (!slots[i].used) continue;
-      int temp = (int)lroundf(dallas.getTempC(slots[i].addr));
+      float t = dallas.getTempC(slots[i].addr);
+      if (t == DEVICE_DISCONNECTED_C || isnan(t)) continue;
+      int temp = lroundf(t);
       Serial.printf("[DEBUG] Sensor%d: %d °C\n", i + 1, temp);
       zbTemp[i].setTemperature(temp);
       zbTemp[i].reportTemperature();
